@@ -331,7 +331,7 @@ async def call_claude(skill: dict, content: list, prior: list | None = None, con
         container["id"] = container_id
     messages = [{"role": "user", "content": content}] + (prior or [])
     return await client().messages.create(
-        model=MODEL, max_tokens=MAX_TOKENS, container=container, messages=messages, tools=tools_for(skill, web))
+        model=MODEL, max_tokens=int(skill.get("max_tokens", MAX_TOKENS)), container=container, messages=messages, tools=tools_for(skill, web))
 
 
 def collect(response, texts: list, files: list) -> None:
