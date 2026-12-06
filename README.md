@@ -12,7 +12,7 @@ A small staff web app: upload one or many papers (PDF), pick a Claude skill, and
 
 Skills live in `skills/`, one folder each with its `SKILL.md`. The server registers them with the Claude API by itself when it starts, so nobody has to upload anything by hand. To change a skill, edit its folder and push; the next deploy registers the new version and removes the old one.
 
-`skills.json` lists what staff see for each skill folder: `label`, `description`, `instructions` (extra guidance sent with every run), `anthropic_skills` (built-in helpers such as `docx` to load alongside it) and `merge_csv` (combine each paper's CSV row into one import file in the "Download all" zip).
+`skills.json` lists what staff see for each skill folder: `label`, `description`, `instructions` (extra guidance sent with every run), `anthropic_skills` (built-in helpers such as `docx` to load alongside it), `web_search` (let Claude look things up online, with a `max_uses` cap per paper) and `merge_csv` (combine each paper's CSV row into one import file in the "Download all" zip).
 
 Notes: API skills run with no internet access and cannot install packages at run time, and a skill's `name` cannot contain "claude" or "anthropic".
 

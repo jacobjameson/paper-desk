@@ -90,8 +90,8 @@
     $('outSkill').textContent = it.skill;
     $('outName').textContent = it.paper;
     const note = $('outNote');
-    note.hidden = !(it.error || it.truncated);
-    note.textContent = it.error || (it.truncated ? 'This output hit the length limit and may be cut off.' : '');
+    note.hidden = !(it.error || it.truncated || it.notice);
+    note.textContent = it.error || (it.truncated ? 'This output hit the length limit and may be cut off.' : '') || it.notice || '';
     $('outText').textContent = it.status === 'done' ? (it.text || '(No text output. See the files above.)')
       : it.status === 'error' ? '' : 'Working on this paper…';
     const actions = [];
@@ -135,7 +135,7 @@
           if (r.status === 404) { lost = true; break; }       // server restarted: resubmit
           if (!r.ok) continue;
           const job = await r.json();
-          if (job.status === 'done') { Object.assign(it, { status: 'done', text: job.text, files: job.files, truncated: job.truncated }); break; }
+          if (job.status === 'done') { Object.assign(it, { status: 'done', text: job.text, files: job.files, truncated: job.truncated, notice: job.notice }); break; }
           if (job.status === 'error') { it.status = 'error'; it.error = job.error; break; }
         }
         if (!lost) break;

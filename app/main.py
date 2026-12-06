@@ -315,21 +315,32 @@ def build_prompt(skill: dict, filename: str) -> str:
     )
 
 
-async def call_claude(skill: dict, content: list, prior: list | None = None, container_id: str | None = None):
+def tools_for(skill: dict, web: bool) -> list:
+    tools = list(TOOLS)
+    if web and skill.get("web_search"):
+        tools.append({"type": "web_search_20250305", "name": "web_search",
+                      "max_uses": int(skill["web_search"].get("max_uses", 4))})
+    return tools
+
+
+async def call_claude(skill: dict, content: list, prior: list | None = None, container_id: str | None = None,
+                      web: bool = True):
     container: dict = {"skills": [{"type": "custom", "skill_id": skill["skill_id"], "version": "latest"}] + [
         {"type": "anthropic", "skill_id": name, "version": "latest"} for name in skill.get("anthropic_skills", [])]}
     if container_id:
         container["id"] = container_id
     messages = [{"role": "user", "content": content}] + (prior or [])
     return await client().messages.create(
-        model=MODEL, max_tokens=MAX_TOKENS, container=container, messages=messages, tools=TOOLS)
+        model=MODEL, max_tokens=MAX_TOKENS, container=container, messages=messages, tools=tools_for(skill, web))
 
 
 def collect(response, texts: list, files: list) -> None:
     for block in response.content:
         if block.type == "text":
             texts.append(block.text)
-        elif block.type == "bash_code_execution_tool_result":
+            continue
+        texts.clear()  # keep only what Claude says after its last tool step: the final answer
+        if block.type == "bash_code_execution_tool_result":
             inner = block.content
             if getattr(inner, "type", "") == "bash_code_execution_result":
                 for out in inner.content or []:
@@ -346,13 +357,19 @@ async def run_job(job_id: str, skill: dict, filename: str, data: bytes) -> None:
             text_block = {"type": "text", "text": build_prompt(skill, filename)}
             upload_block = {"type": "container_upload", "file_id": uploaded.id}
             doc_block = {"type": "document", "source": {"type": "file", "file_id": uploaded.id}}
-            content = [doc_block, upload_block, text_block]
-            try:
-                response = await call_claude(skill, content)
-            except anthropic.BadRequestError:
-                # e.g. the PDF is too long to read directly: let the skill read it in the container
-                content = [upload_block, text_block]
-                response = await call_claude(skill, content)
+            # Fall back step by step if the API rejects a request: without the directly attached
+            # PDF (too long to read that way), then without web search (disabled for the organization).
+            wants_web = bool(skill.get("web_search"))
+            attempts = [([doc_block, upload_block, text_block], True), ([upload_block, text_block], True)]
+            if wants_web:
+                attempts += [([doc_block, upload_block, text_block], False), ([upload_block, text_block], False)]
+            for i, (content, web) in enumerate(attempts):
+                try:
+                    response = await call_claude(skill, content, web=web)
+                    break
+                except anthropic.BadRequestError:
+                    if i == len(attempts) - 1:
+                        raise
 
             texts: list[str] = []
             file_ids: list[str] = []
@@ -362,7 +379,7 @@ async def run_job(job_id: str, skill: dict, filename: str, data: bytes) -> None:
                 if response.stop_reason != "pause_turn":
                     break
                 prior.append({"role": "assistant", "content": response.content})
-                response = await call_claude(skill, content, prior, response.container.id)
+                response = await call_claude(skill, content, prior, response.container.id, web=web)
                 collect(response, texts, file_ids)
 
             files = []
@@ -377,7 +394,9 @@ async def run_job(job_id: str, skill: dict, filename: str, data: bytes) -> None:
             except anthropic.APIError:
                 pass
             job.update(status="done", text="\n\n".join(t for t in texts if t.strip()).strip(),
-                       files=files, truncated=response.stop_reason == "max_tokens")
+                       files=files, truncated=response.stop_reason == "max_tokens",
+                       notice="Web lookups were not available for this run, so web-sourced fields are flagged."
+                       if wants_web and not web else "")
         except anthropic.RateLimitError:
             job.update(status="error", error="Claude is rate limiting this account. Try again in a minute.")
         except anthropic.APIStatusError as e:
