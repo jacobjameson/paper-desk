@@ -1,3 +1,20 @@
 {
-  "skills": []
+  "skills": [
+    {
+      "folder": "chds-repository-light",
+      "skill_id": "",
+      "name": "chds-repository-light",
+      "label": "Repository entry (light)",
+      "description": "One Word document per paper with citation, descriptions, tags and backend fields, plus a CSV import row.",
+      "anthropic_skills": [
+        "docx"
+      ],
+      "merge_csv": {
+        "file": "csv_row.csv",
+        "header": "title,import_id,abbreviated_title,year,date,publication_date,source,pages,minutes,description,citation,abstract,notes,show_on_search,open_access,link_to_pdf,link_to_url,video_link,created_at,deleted_at,link_icon,format,general_resource_type,educational_resource_type,educational_level,educational_environment,educational_topic,regions,topics,foci,sectors",
+        "output": "Repository_Import_{date}.csv"
+      },
+      "instructions": "You are running through the API on exactly one paper, so follow the skill's 'claude.ai' route: build the .docx directly with real Heading 1 and Heading 2 styles (use the docx skill; do not rely on pandoc or chds_reference.docx being present). Ignore the skill's Batch mode section: there are no subagents and no shared CSV here. Write this paper's single CSV row, with no header line, to a file named csv_row.csv. There is no internet access. Do not look up a DOI, landing URL or open-access status; when the paper does not state one, leave it out and flag it in Administrative Evidence and Flags. Save the Repository_<FirstAuthor>_<Year>_<Short_Title>.docx file and csv_row.csv at the top level of $OUTPUT_DIR. Reply with the skill's Delivery note only (up to three lines); do not repeat the document."
+    }
+  ]
 }

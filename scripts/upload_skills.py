@@ -36,9 +36,18 @@ def main() -> None:
         if not skill_md.exists():
             print(f"skip {folder.name}: no SKILL.md")
             continue
+        missing = sorted({ref for ref in re.findall(r"references/[\w.-]+\.md", skill_md.read_text(encoding="utf-8"))
+                          if not (folder / ref).exists()})
+        if missing:
+            print(f"skip {folder.name}: SKILL.md refers to files that are not in the folder: {', '.join(missing)}")
+            continue
         meta = front_matter(skill_md)
         name = meta.get("name", folder.name)
-        if folder.name in known:
+        if folder.name in known and not known[folder.name].get("skill_id"):
+            skill = client.skills.create(files=files_from_dir(str(folder)))
+            known[folder.name]["skill_id"] = skill.id
+            print(f"created {name}: {skill.id}")
+        elif folder.name in known:
             client.skills.versions.create(
                 skill_id=known[folder.name]["skill_id"], files=files_from_dir(str(folder))
             )
@@ -51,6 +60,7 @@ def main() -> None:
                 "name": name,
                 "label": name.replace("-", " ").capitalize(),
                 "description": meta.get("description", "")[:200],
+                "anthropic_skills": [],
                 "instructions": "",
             }
             print(f"created {name}: {skill.id}")

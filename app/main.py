@@ -1,5 +1,6 @@
 """Paper Desk: staff upload papers, pick a skill, and Claude runs it on each paper."""
 import asyncio
+import csv
 import hmac
 import io
 import json
@@ -10,6 +11,8 @@ import secrets
 import time
 import uuid
 import zipfile
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import anthropic
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -26,6 +29,7 @@ MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "16000"))
 MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "3"))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "30"))
+APP_TIMEZONE = os.environ.get("APP_TIMEZONE", "America/New_York")
 SESSION_DAYS = 14
 COOKIE = "pd_session"
 
@@ -123,7 +127,7 @@ async def logout():
 async def config(request: Request):
     require_staff(request)
     skills = [{"id": s["skill_id"], "label": s.get("label") or s.get("name", "Skill"),
-               "description": s.get("description", "")} for s in load_skills()]
+               "description": s.get("description", "")} for s in load_skills() if s.get("skill_id")]
     return {"appName": APP_NAME, "skills": skills, "parallel": MAX_PARALLEL,
             "maxUploadMb": MAX_UPLOAD_MB, "ready": bool(os.environ.get("ANTHROPIC_API_KEY"))}
 
@@ -131,7 +135,7 @@ async def config(request: Request):
 @app.post("/api/jobs")
 async def create_job(request: Request, skill_id: str = Form(...), paper: UploadFile = File(...)):
     require_staff(request)
-    skill = next((s for s in load_skills() if s["skill_id"] == skill_id), None)
+    skill = next((s for s in load_skills() if s.get("skill_id") and s["skill_id"] == skill_id), None)
     if skill is None:
         raise HTTPException(400, "That skill is not available.")
     data = await paper.read()
@@ -171,24 +175,46 @@ async def download(request: Request, file_id: str, name: str = "output"):
 
 @app.post("/api/zip")
 async def zip_all(request: Request):
-    """Body: {"items": [{"paper": str, "text": str, "files": [{"id", "name"}]}]}"""
+    """Body: {"items": [{"paper", "skillId", "text", "files": [{"id", "name"}]}]}
+
+    Skills with a "merge_csv" setting get their per-paper CSV rows combined
+    into one import file (header written once), in the order of the items.
+    """
     require_staff(request)
     body = await request.json()
+    skills = {s.get("skill_id"): s for s in load_skills()}
+    merged: dict[str, dict] = {}  # output filename -> {"header": [...], "rows": [...]}
+    today = datetime.now(ZoneInfo(APP_TIMEZONE)).strftime("%Y-%m-%d")
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for item in (body.get("items") or [])[:200]:
             stem = safe_name(str(item.get("paper", "paper"))).removesuffix(".pdf")
+            merge = (skills.get(item.get("skillId")) or {}).get("merge_csv")
             if item.get("text"):
-                z.writestr(f"{stem}/{stem}.md", str(item["text"]))
+                z.writestr(f"{stem}/{stem}_notes.md", str(item["text"]))
             for f in (item.get("files") or [])[:20]:
                 if not FILE_ID.match(str(f.get("id", ""))):
                     continue
+                name = safe_name(str(f.get("name", "output")))
                 try:
-                    content = await client().files.download(f["id"])
-                    z.writestr(f"{stem}/{safe_name(str(f.get('name', 'output')))}", await content.read())
+                    data = await (await client().files.download(f["id"])).read()
                 except anthropic.APIError:
-                    z.writestr(f"{stem}/MISSING-{safe_name(str(f.get('name', 'output')))}.txt",
-                               "This file could not be fetched.")
+                    z.writestr(f"{stem}/MISSING-{name}.txt", "This file could not be fetched.")
+                    continue
+                if merge and name == merge["file"]:
+                    header = next(csv.reader([merge["header"]]))
+                    out = merged.setdefault(merge["output"].replace("{date}", today), {"header": header, "rows": []})
+                    for row in csv.reader(io.StringIO(data.decode("utf-8-sig", "replace"))):
+                        if row and row != header:
+                            out["rows"].append(row)
+                else:
+                    z.writestr(f"{stem}/{name}", data)
+        for name, out in merged.items():
+            text = io.StringIO()
+            writer = csv.writer(text, lineterminator="\n")
+            writer.writerow(out["header"])
+            writer.writerows(out["rows"])
+            z.writestr(safe_name(name), text.getvalue())
     return Response(buf.getvalue(), media_type="application/zip",
                     headers={"Content-Disposition": 'attachment; filename="paper-desk-results.zip"'})
 
@@ -215,7 +241,8 @@ def build_prompt(skill: dict, filename: str) -> str:
 
 
 async def call_claude(skill: dict, content: list, prior: list | None = None, container_id: str | None = None):
-    container: dict = {"skills": [{"type": "custom", "skill_id": skill["skill_id"], "version": "latest"}]}
+    container: dict = {"skills": [{"type": "custom", "skill_id": skill["skill_id"], "version": "latest"}] + [
+        {"type": "anthropic", "skill_id": name, "version": "latest"} for name in skill.get("anthropic_skills", [])]}
     if container_id:
         container["id"] = container_id
     messages = [{"role": "user", "content": content}] + (prior or [])

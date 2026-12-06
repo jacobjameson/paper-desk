@@ -20,6 +20,8 @@ A small staff web app: upload one or many papers (PDF), pick a Claude skill, and
 
 3. Commit the updated `skills.json`. You can edit each skill's `label` (what staff see) and `instructions` (extra guidance sent with every run) in that file.
 
+`skills.json` also supports two optional settings per skill: `anthropic_skills` (built-in helpers such as `docx` to load alongside it) and `merge_csv` (combine each paper's CSV row into one import file in the "Download all" zip). A skill listed with an empty `skill_id` is hidden from staff until the upload script registers it.
+
 Notes: API skills run with no internet access and cannot install packages at run time, and a skill's `name` cannot contain "claude" or "anthropic".
 
 ## Deploy on Render

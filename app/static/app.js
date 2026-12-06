@@ -193,7 +193,7 @@
   $('zip').onclick = async () => {
     const btn = $('zip'); btn.disabled = true; btn.textContent = 'Preparing…';
     try {
-      const body = { items: items.filter((i) => i.status === 'done').map((i) => ({ paper: i.paper, text: i.text, files: i.files })) };
+      const body = { items: items.filter((i) => i.status === 'done').map((i) => ({ paper: i.paper, skillId: i.skillId, text: i.text, files: i.files })) };
       const r = await api('/api/zip', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error('zip failed');
       const a = el('a', { href: URL.createObjectURL(await r.blob()), download: 'paper-desk-results.zip' });
