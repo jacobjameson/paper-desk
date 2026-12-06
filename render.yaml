@@ -13,7 +13,7 @@ services:
         sync: false
       - key: SESSION_SECRET
         generateValue: true
-      - key: APP_NAME
+      - key: SITE_NAME
         value: CHDS Repository
       - key: CLAUDE_MODEL
         value: claude-sonnet-5-5

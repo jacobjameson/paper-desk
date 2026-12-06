@@ -87,20 +87,20 @@
     const it = items.find((i) => i.key === selected);
     $('output').hidden = !it;
     if (!it) return;
+    const doc = it.status === 'done' ? (it.files || []).find((f) => /\.docx$/i.test(f.name)) : null;
     $('outSkill').textContent = it.skill;
     $('outName').textContent = it.paper;
     const note = $('outNote');
     note.hidden = !(it.error || it.truncated || it.notice);
     note.textContent = it.error || (it.truncated ? 'This output hit the length limit and may be cut off.' : '') || it.notice || '';
-    const doc = it.status === 'done' ? (it.files || []).find((f) => /\.docx$/i.test(f.name)) : null;
     const notes = $('outText');
     notes.classList.toggle('notes', !!doc);
-    notes.hidden = it.status === 'error' || (it.status === 'done' && !it.text && !!doc);
+    notes.hidden = it.status === 'error' || !!doc;   // with a document to read, the run notes are not shown
     notes.textContent = it.status === 'done' ? (it.text || '(No text output. See the files above.)')
       : it.status === 'error' ? '' : 'Working on this paper…';
     showDocument(it, doc);
     const actions = [];
-    if (it.status === 'done' && it.text) {
+    if (it.status === 'done' && it.text && !doc) {
       const copy = el('button', { className: 'ghost', type: 'button', textContent: 'Copy text' });
       copy.onclick = async () => {
         try { await navigator.clipboard.writeText(it.text); copy.textContent = 'Copied'; }

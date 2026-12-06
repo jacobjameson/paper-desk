@@ -33,7 +33,7 @@ To move off the free tier, change the instance type in the Render dashboard.
 | `ANTHROPIC_API_KEY` | none | Claude API key (required) |
 | `APP_PASSWORD` | none | Shared staff password (required; sign-in is refused without it) |
 | `SESSION_SECRET` | random | Keeps staff signed in across restarts |
-| `APP_NAME` | CHDS Repository | Name shown in the header |
+| `SITE_NAME` | CHDS Repository | Name shown in the header |
 | `CLAUDE_MODEL` | claude-sonnet-5-5 | Model used for runs |
 | `MAX_PARALLEL` | 3 | Papers processed at once |
 | `MAX_TOKENS` | 16000 | Output length limit per paper |

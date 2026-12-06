@@ -31,7 +31,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATIC = pathlib.Path(__file__).resolve().parent / "static"
 
-APP_NAME = os.environ.get("APP_NAME", "CHDS Repository")
+APP_NAME = os.environ.get("SITE_NAME", "CHDS Repository")  # shown in the header and tab title
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "16000"))
