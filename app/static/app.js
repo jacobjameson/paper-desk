@@ -50,7 +50,7 @@
   function renderSkills() {
     const box = $('skills');
     if (!config.skills.length) {
-      box.replaceChildren(el('p', { className: 'muted', textContent: 'No skills are set up yet. See the README: add skill folders and run the upload script.' }));
+      box.replaceChildren(el('p', { className: 'muted', textContent: 'No skills are available yet. If this stays empty after a minute, reload the page.' }));
       return;
     }
     box.replaceChildren(...config.skills.map((s) => {
@@ -209,6 +209,7 @@
       $('appName').textContent = config.appName; document.title = config.appName;
       if (config.skills.length === 1) skillId = config.skills[0].id;
       if (!config.ready) banner('The server has no Claude API key yet, so runs will fail. Add ANTHROPIC_API_KEY in the host settings.');
+      else if ((config.skillErrors || []).length) banner('A skill could not be set up. ' + config.skillErrors.join(' | '));
     } catch { banner('Could not reach the server. Reload the page in a minute.'); }
     renderSkills(); renderFiles(); renderResults();
   })();

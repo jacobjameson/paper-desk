@@ -1,6 +1,7 @@
 """Paper Desk: staff upload papers, pick a skill, and Claude runs it on each paper."""
 import asyncio
 import csv
+import hashlib
 import hmac
 import io
 import json
@@ -15,6 +16,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import anthropic
+from anthropic.lib import files_from_dir
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -56,6 +58,76 @@ def load_skills() -> list[dict]:
         return json.loads((ROOT / "skills.json").read_text()).get("skills", [])
     except (OSError, ValueError):
         return []
+
+
+# ---------- skills are registered with the Claude API by the server itself ----------
+# Each folder in skills/ is uploaded once and found again after a restart by its
+# display name, which carries a hash of the folder's contents. Editing a skill in
+# the repo changes the hash, so the next deploy uploads the new version.
+
+REGISTRY: dict[str, str] = {}      # folder -> skill id on the Claude API
+SKILL_ERRORS: dict[str, str] = {}  # folder -> why it could not be registered
+_registering = asyncio.Lock()
+_last_attempt = 0.0
+
+
+def folder_hash(folder: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    for f in sorted(p for p in folder.rglob("*") if p.is_file()):
+        h.update(f.relative_to(folder).as_posix().encode() + b"\0" + f.read_bytes() + b"\0")
+    return h.hexdigest()[:10]
+
+
+async def ensure_skills() -> None:
+    global _last_attempt
+    pending = [s for s in load_skills() if s.get("folder") and s["folder"] not in REGISTRY]
+    if not pending or not os.environ.get("ANTHROPIC_API_KEY"):
+        return
+    async with _registering:
+        if time.time() - _last_attempt < 60 and SKILL_ERRORS:
+            return  # don't hammer the API after a failure
+        _last_attempt = time.time()
+        try:
+            existing = [s async for s in client().skills.list(source="custom", limit=100)]
+        except anthropic.APIError as e:
+            for s in pending:
+                SKILL_ERRORS[s["folder"]] = f"Could not list skills: {getattr(e, 'message', e)}"[:300]
+            return
+        for cfg in pending:
+            name = cfg["folder"]
+            if name in REGISTRY:
+                continue
+            folder = ROOT / "skills" / name
+            skill_md = folder / "SKILL.md"
+            if not skill_md.is_file():
+                SKILL_ERRORS[name] = "No SKILL.md found in the skills folder."
+                continue
+            missing = sorted({r for r in re.findall(r"references/[\w.-]+\.md", skill_md.read_text(encoding="utf-8"))
+                              if not (folder / r).exists()})
+            if missing:
+                SKILL_ERRORS[name] = "Skill is missing files: " + ", ".join(missing)
+                continue
+            display = f"{name} [{folder_hash(folder)}]"
+            try:
+                match = next((s for s in existing if s.display_name == display), None)
+                if match is None:
+                    for stale in (s for s in existing if (s.display_name or "").startswith(f"{name} [")):
+                        try:
+                            await client().skills.delete(stale.id)
+                        except anthropic.APIError as e:
+                            print(f"could not delete old skill {stale.id}: {e!r}")
+                    match = await client().skills.create(files=files_from_dir(str(folder)), display_name=display)
+                    print(f"registered skill {display}: {match.id}")
+                REGISTRY[name] = match.id
+                SKILL_ERRORS.pop(name, None)
+            except anthropic.APIError as e:
+                SKILL_ERRORS[name] = f"Could not register: {getattr(e, 'message', e)}"[:300]
+                print(f"skill {name} failed to register: {e!r}")
+
+
+@app.on_event("startup")
+async def register_on_startup() -> None:
+    asyncio.create_task(ensure_skills())
 
 
 def signed_in(request: Request) -> bool:
@@ -126,18 +198,21 @@ async def logout():
 @app.get("/api/config")
 async def config(request: Request):
     require_staff(request)
-    skills = [{"id": s["skill_id"], "label": s.get("label") or s.get("name", "Skill"),
-               "description": s.get("description", "")} for s in load_skills() if s.get("skill_id")]
+    await ensure_skills()
+    skills = [{"id": s["folder"], "label": s.get("label") or s.get("name", "Skill"),
+               "description": s.get("description", "")} for s in load_skills() if s.get("folder") in REGISTRY]
     return {"appName": APP_NAME, "skills": skills, "parallel": MAX_PARALLEL,
-            "maxUploadMb": MAX_UPLOAD_MB, "ready": bool(os.environ.get("ANTHROPIC_API_KEY"))}
+            "maxUploadMb": MAX_UPLOAD_MB, "ready": bool(os.environ.get("ANTHROPIC_API_KEY")),
+            "skillErrors": [f"{k}: {v}" for k, v in SKILL_ERRORS.items()]}
 
 
 @app.post("/api/jobs")
 async def create_job(request: Request, skill_id: str = Form(...), paper: UploadFile = File(...)):
     require_staff(request)
-    skill = next((s for s in load_skills() if s.get("skill_id") and s["skill_id"] == skill_id), None)
+    skill = next((s for s in load_skills() if s.get("folder") == skill_id and skill_id in REGISTRY), None)
     if skill is None:
         raise HTTPException(400, "That skill is not available.")
+    skill = {**skill, "skill_id": REGISTRY[skill_id]}
     data = await paper.read()
     if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
         raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB.")
@@ -182,7 +257,7 @@ async def zip_all(request: Request):
     """
     require_staff(request)
     body = await request.json()
-    skills = {s.get("skill_id"): s for s in load_skills()}
+    skills = {s.get("folder"): s for s in load_skills()}
     merged: dict[str, dict] = {}  # output filename -> {"header": [...], "rows": [...]}
     today = datetime.now(ZoneInfo(APP_TIMEZONE)).strftime("%Y-%m-%d")
     buf = io.BytesIO()

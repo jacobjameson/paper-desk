@@ -8,19 +8,11 @@ A small staff web app: upload one or many papers (PDF), pick a Claude skill, and
 - The server uploads the PDF to the Claude API, runs the chosen skill on it, and returns the text plus any files the skill created.
 - Finished results are kept in the staff member's browser, so there is no database. A server restart only costs the papers that were in progress, and those are resubmitted automatically while the tab is open.
 
-## Set up your skills (once, and whenever a skill changes)
+## Skills
 
-1. Copy each skill folder (the one containing `SKILL.md`) into `skills/`.
-2. Run, on your own computer:
+Skills live in `skills/`, one folder each with its `SKILL.md`. The server registers them with the Claude API by itself when it starts, so nobody has to upload anything by hand. To change a skill, edit its folder and push; the next deploy registers the new version and removes the old one.
 
-   ```
-   pip install -r requirements.txt
-   ANTHROPIC_API_KEY=your-key python scripts/upload_skills.py
-   ```
-
-3. Commit the updated `skills.json`. You can edit each skill's `label` (what staff see) and `instructions` (extra guidance sent with every run) in that file.
-
-`skills.json` also supports two optional settings per skill: `anthropic_skills` (built-in helpers such as `docx` to load alongside it) and `merge_csv` (combine each paper's CSV row into one import file in the "Download all" zip). A skill listed with an empty `skill_id` is hidden from staff until the upload script registers it.
+`skills.json` lists what staff see for each skill folder: `label`, `description`, `instructions` (extra guidance sent with every run), `anthropic_skills` (built-in helpers such as `docx` to load alongside it) and `merge_csv` (combine each paper's CSV row into one import file in the "Download all" zip).
 
 Notes: API skills run with no internet access and cannot install packages at run time, and a skill's `name` cannot contain "claude" or "anthropic".
 
