@@ -1,0 +1,290 @@
+"""Paper Desk: staff upload papers, pick a skill, and Claude runs it on each paper."""
+import asyncio
+import hmac
+import io
+import json
+import os
+import pathlib
+import re
+import secrets
+import time
+import uuid
+import zipfile
+
+import anthropic
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from itsdangerous import BadSignature, URLSafeTimedSerializer
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+STATIC = pathlib.Path(__file__).resolve().parent / "static"
+
+APP_NAME = os.environ.get("APP_NAME", "Paper Desk")
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "16000"))
+MAX_PARALLEL = int(os.environ.get("MAX_PARALLEL", "3"))
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "30"))
+SESSION_DAYS = 14
+COOKIE = "pd_session"
+
+signer = URLSafeTimedSerializer(os.environ.get("SESSION_SECRET") or secrets.token_hex(32))
+app = FastAPI(title=APP_NAME, docs_url=None, redoc_url=None, openapi_url=None)
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+_client: anthropic.AsyncAnthropic | None = None
+_slots = asyncio.Semaphore(MAX_PARALLEL)
+JOBS: dict[str, dict] = {}  # in memory only; the browser keeps finished results
+FILE_ID = re.compile(r"^file_[A-Za-z0-9_-]{6,80}$")
+TOOLS = [{"type": "code_execution_20250825", "name": "code_execution"}]
+
+
+def client() -> anthropic.AsyncAnthropic:
+    global _client
+    if _client is None:
+        _client = anthropic.AsyncAnthropic(max_retries=4, timeout=900)
+    return _client
+
+
+def load_skills() -> list[dict]:
+    try:
+        return json.loads((ROOT / "skills.json").read_text()).get("skills", [])
+    except (OSError, ValueError):
+        return []
+
+
+def signed_in(request: Request) -> bool:
+    token = request.cookies.get(COOKIE)
+    if not token:
+        return False
+    try:
+        return signer.loads(token, max_age=SESSION_DAYS * 86400) == "staff"
+    except BadSignature:
+        return False
+
+
+def require_staff(request: Request) -> None:
+    if not signed_in(request):
+        raise HTTPException(401, "Please sign in again.")
+
+
+def safe_name(name: str, fallback: str = "file") -> str:
+    name = re.sub(r"[^\w.\- ]+", "_", pathlib.PurePath(name or "").name).strip(" .")
+    return name[:120] or fallback
+
+
+# ---------- pages and sign-in ----------
+
+@app.get("/healthz")
+async def healthz():
+    return {"ok": True}
+
+
+@app.get("/")
+async def home(request: Request):
+    if not signed_in(request):
+        return RedirectResponse("/login", 303)
+    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/login")
+async def login_page(error: int = 0):
+    html = (STATIC / "login.html").read_text(encoding="utf-8")
+    note = ""
+    if not APP_PASSWORD:
+        note = "Sign-in is not set up yet: the APP_PASSWORD setting is missing on the server."
+    elif error:
+        note = "That password was not right."
+    return HTMLResponse(html.replace("{{APP_NAME}}", APP_NAME).replace("{{NOTE}}", note))
+
+
+@app.post("/login")
+async def login(password: str = Form(...)):
+    await asyncio.sleep(0.6)  # slows down guessing
+    if not APP_PASSWORD or not hmac.compare_digest(password.encode(), APP_PASSWORD.encode()):
+        return RedirectResponse("/login?error=1", 303)
+    resp = RedirectResponse("/", 303)
+    resp.set_cookie(COOKIE, signer.dumps("staff"), max_age=SESSION_DAYS * 86400,
+                    httponly=True, samesite="lax", secure=bool(os.environ.get("RENDER")))
+    return resp
+
+
+@app.post("/logout")
+async def logout():
+    resp = RedirectResponse("/login", 303)
+    resp.delete_cookie(COOKIE)
+    return resp
+
+
+# ---------- API ----------
+
+@app.get("/api/config")
+async def config(request: Request):
+    require_staff(request)
+    skills = [{"id": s["skill_id"], "label": s.get("label") or s.get("name", "Skill"),
+               "description": s.get("description", "")} for s in load_skills()]
+    return {"appName": APP_NAME, "skills": skills, "parallel": MAX_PARALLEL,
+            "maxUploadMb": MAX_UPLOAD_MB, "ready": bool(os.environ.get("ANTHROPIC_API_KEY"))}
+
+
+@app.post("/api/jobs")
+async def create_job(request: Request, skill_id: str = Form(...), paper: UploadFile = File(...)):
+    require_staff(request)
+    skill = next((s for s in load_skills() if s["skill_id"] == skill_id), None)
+    if skill is None:
+        raise HTTPException(400, "That skill is not available.")
+    data = await paper.read()
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB.")
+    if not data.startswith(b"%PDF"):
+        raise HTTPException(400, "Only PDF files are supported.")
+    prune_jobs()
+    job_id = uuid.uuid4().hex
+    JOBS[job_id] = {"status": "queued", "created": time.time()}
+    asyncio.create_task(run_job(job_id, skill, safe_name(paper.filename, "paper.pdf"), data))
+    return {"job": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(request: Request, job_id: str):
+    require_staff(request)
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "Job not found (the server may have restarted).")
+    return job
+
+
+@app.get("/api/files/{file_id}")
+async def download(request: Request, file_id: str, name: str = "output"):
+    require_staff(request)
+    if not FILE_ID.match(file_id):
+        raise HTTPException(400, "Bad file id.")
+    try:
+        content = await client().files.download(file_id)
+        data = await content.read()
+    except anthropic.APIStatusError as e:
+        raise HTTPException(404 if e.status_code == 404 else 502, "Could not fetch that file.")
+    return Response(data, media_type="application/octet-stream",
+                    headers={"Content-Disposition": f'attachment; filename="{safe_name(name, "output")}"'})
+
+
+@app.post("/api/zip")
+async def zip_all(request: Request):
+    """Body: {"items": [{"paper": str, "text": str, "files": [{"id", "name"}]}]}"""
+    require_staff(request)
+    body = await request.json()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for item in (body.get("items") or [])[:200]:
+            stem = safe_name(str(item.get("paper", "paper"))).removesuffix(".pdf")
+            if item.get("text"):
+                z.writestr(f"{stem}/{stem}.md", str(item["text"]))
+            for f in (item.get("files") or [])[:20]:
+                if not FILE_ID.match(str(f.get("id", ""))):
+                    continue
+                try:
+                    content = await client().files.download(f["id"])
+                    z.writestr(f"{stem}/{safe_name(str(f.get('name', 'output')))}", await content.read())
+                except anthropic.APIError:
+                    z.writestr(f"{stem}/MISSING-{safe_name(str(f.get('name', 'output')))}.txt",
+                               "This file could not be fetched.")
+    return Response(buf.getvalue(), media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="paper-desk-results.zip"'})
+
+
+# ---------- running a skill on one paper ----------
+
+def prune_jobs() -> None:
+    cutoff = time.time() - 6 * 3600
+    for jid in [j for j, v in JOBS.items() if v["created"] < cutoff]:
+        JOBS.pop(jid, None)
+
+
+def build_prompt(skill: dict, filename: str) -> str:
+    extra = (skill.get("instructions") or "").strip()
+    return (
+        f'Use the "{skill.get("name", "")}" skill on the attached paper "{filename}". '
+        "The same PDF has also been uploaded into the code execution container. "
+        "Follow the skill's instructions exactly and produce the output it defines. "
+        "If the skill produces a file (Word, Excel, PowerPoint, PDF or similar), save the finished "
+        "file at the top level of $OUTPUT_DIR in the same command that creates it, so it is returned. "
+        "Reply with the finished output only, with no commentary about your process."
+        + (f"\n\nAdditional instructions: {extra}" if extra else "")
+    )
+
+
+async def call_claude(skill: dict, content: list, prior: list | None = None, container_id: str | None = None):
+    container: dict = {"skills": [{"type": "custom", "skill_id": skill["skill_id"], "version": "latest"}]}
+    if container_id:
+        container["id"] = container_id
+    messages = [{"role": "user", "content": content}] + (prior or [])
+    return await client().messages.create(
+        model=MODEL, max_tokens=MAX_TOKENS, container=container, messages=messages, tools=TOOLS)
+
+
+def collect(response, texts: list, files: list) -> None:
+    for block in response.content:
+        if block.type == "text":
+            texts.append(block.text)
+        elif block.type == "bash_code_execution_tool_result":
+            inner = block.content
+            if getattr(inner, "type", "") == "bash_code_execution_result":
+                for out in inner.content or []:
+                    if getattr(out, "file_id", None):
+                        files.append(out.file_id)
+
+
+async def run_job(job_id: str, skill: dict, filename: str, data: bytes) -> None:
+    job = JOBS[job_id]
+    async with _slots:
+        job["status"] = "running"
+        try:
+            uploaded = await client().files.upload(file=(filename, data, "application/pdf"))
+            text_block = {"type": "text", "text": build_prompt(skill, filename)}
+            upload_block = {"type": "container_upload", "file_id": uploaded.id}
+            doc_block = {"type": "document", "source": {"type": "file", "file_id": uploaded.id}}
+            content = [doc_block, upload_block, text_block]
+            try:
+                response = await call_claude(skill, content)
+            except anthropic.BadRequestError:
+                # e.g. the PDF is too long to read directly: let the skill read it in the container
+                content = [upload_block, text_block]
+                response = await call_claude(skill, content)
+
+            texts: list[str] = []
+            file_ids: list[str] = []
+            prior: list = []
+            collect(response, texts, file_ids)
+            for _ in range(10):  # long runs pause and must be continued
+                if response.stop_reason != "pause_turn":
+                    break
+                prior.append({"role": "assistant", "content": response.content})
+                response = await call_claude(skill, content, prior, response.container.id)
+                collect(response, texts, file_ids)
+
+            files = []
+            for fid in dict.fromkeys(file_ids):
+                try:
+                    meta = await client().files.retrieve_metadata(fid)
+                    files.append({"id": fid, "name": meta.filename})
+                except anthropic.APIError:
+                    files.append({"id": fid, "name": "output"})
+            try:
+                await client().files.delete(uploaded.id)  # don't keep the paper on file storage
+            except anthropic.APIError:
+                pass
+            job.update(status="done", text="\n\n".join(t for t in texts if t.strip()).strip(),
+                       files=files, truncated=response.stop_reason == "max_tokens")
+        except anthropic.RateLimitError:
+            job.update(status="error", error="Claude is rate limiting this account. Try again in a minute.")
+        except anthropic.APIStatusError as e:
+            job.update(status="error", error=f"Claude API error {e.status_code}: {getattr(e, 'message', '')}"[:300])
+        except Exception as e:  # noqa: BLE001 - report anything else to the user
+            job.update(status="error", error=f"Something went wrong: {type(e).__name__}")
+            print(f"job {job_id} failed: {e!r}")
+
+
+@app.exception_handler(HTTPException)
+async def http_error(_: Request, exc: HTTPException):
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
