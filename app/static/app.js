@@ -1,4 +1,4 @@
-// Paper Desk front end. The browser drives the batch: one request per paper,
+// CHDS Repository front end. The browser drives the batch: one request per paper,
 // a few at a time, and finished results are kept in this browser so a server
 // restart only costs the papers that were in progress.
 (() => {
@@ -92,8 +92,13 @@
     const note = $('outNote');
     note.hidden = !(it.error || it.truncated || it.notice);
     note.textContent = it.error || (it.truncated ? 'This output hit the length limit and may be cut off.' : '') || it.notice || '';
-    $('outText').textContent = it.status === 'done' ? (it.text || '(No text output. See the files above.)')
+    const doc = it.status === 'done' ? (it.files || []).find((f) => /\.docx$/i.test(f.name)) : null;
+    const notes = $('outText');
+    notes.classList.toggle('notes', !!doc);
+    notes.hidden = it.status === 'error' || (it.status === 'done' && !it.text && !!doc);
+    notes.textContent = it.status === 'done' ? (it.text || '(No text output. See the files above.)')
       : it.status === 'error' ? '' : 'Working on this paper…';
+    showDocument(it, doc);
     const actions = [];
     if (it.status === 'done' && it.text) {
       const copy = el('button', { className: 'ghost', type: 'button', textContent: 'Copy text' });
@@ -114,6 +119,34 @@
       actions.push(retry);
     }
     $('outActions').replaceChildren(...actions);
+  }
+
+  // The Word document, converted by the server to clean HTML, shown in a scrollable reader.
+  const previews = new Map();   // file id -> html
+  async function showDocument(it, doc) {
+    const box = $('outDoc');
+    box.hidden = !doc;
+    if (!doc) { box.replaceChildren(); return; }
+    const paint = (html) => {
+      box.classList.remove('loading');
+      box.innerHTML = html;        // sanitized on the server
+      box.querySelectorAll('a').forEach((a) => { a.target = '_blank'; a.rel = 'noopener noreferrer'; });
+      box.scrollTop = 0;
+    };
+    if (box.dataset.file === doc.id && previews.has(doc.id)) return;   // already showing it
+    box.dataset.file = doc.id;
+    if (previews.has(doc.id)) { paint(previews.get(doc.id)); return; }
+    box.classList.add('loading');
+    box.textContent = 'Loading the document…';
+    try {
+      const r = await api(`/api/preview/${encodeURIComponent(doc.id)}`);
+      const body = await r.json();
+      if (!r.ok) throw new Error(body.error || 'Preview failed.');
+      previews.set(doc.id, body.html);
+      if (selected === it.key) paint(body.html);
+    } catch (e) {
+      if (selected === it.key) { box.classList.add('loading'); box.textContent = e.message === 'signed out' ? '' : (e.message || 'This document could not be shown here. Download it instead.'); }
+    }
   }
 
   // ----- running -----
@@ -196,7 +229,7 @@
       const body = { items: items.filter((i) => i.status === 'done').map((i) => ({ paper: i.paper, skillId: i.skillId, text: i.text, files: i.files })) };
       const r = await api('/api/zip', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!r.ok) throw new Error('zip failed');
-      const a = el('a', { href: URL.createObjectURL(await r.blob()), download: 'paper-desk-results.zip' });
+      const a = el('a', { href: URL.createObjectURL(await r.blob()), download: 'CHDS_Repository_results.zip' });
       a.click(); URL.revokeObjectURL(a.href);
     } catch { banner('Could not build the zip. Try again.'); }
     btn.disabled = false; btn.textContent = 'Download all (.zip)';

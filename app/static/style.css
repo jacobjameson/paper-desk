@@ -51,3 +51,18 @@ label.outline{border-color:#0B5C6B;color:#0B5C6B;font-weight:600}
 .note{margin:0;color:#7A1C12;font-size:14px;min-height:1em}
 [hidden]{display:none!important}
 @media (max-width:600px){main{padding:16px}.top{padding:12px 16px}}
+.out-text.notes{font-size:14px;background:#F8FAFB;border:1px solid #DCE2E8;border-radius:8px;padding:12px 14px}
+.doc{max-height:70vh;overflow:auto;border:1px solid #C5CED6;border-radius:8px;background:#fff;padding:32px 40px;font-family:Georgia,"Times New Roman",serif;font-size:16px;line-height:1.6;color:#16212B;overflow-wrap:anywhere}
+.doc.loading{font-family:inherit;font-size:14px;color:#4A5A68;padding:24px}
+.doc h1{font-size:24px;line-height:1.25;margin:0 0 16px}
+.doc h2{font-size:19px;margin:28px 0 8px;padding-top:12px;border-top:1px solid #DCE2E8}
+.doc h3{font-size:16px;margin:20px 0 6px}
+.doc p{margin:0 0 12px}
+.doc ul,.doc ol{margin:0 0 12px;padding-left:24px}
+.doc li{margin-bottom:4px}
+.doc table{width:100%;table-layout:fixed;border-collapse:collapse;margin:0 0 16px;font-family:Inter,system-ui,sans-serif;font-size:14px}
+.doc td,.doc th{border:1px solid #C5CED6;padding:6px 10px;vertical-align:top;text-align:left}
+.doc td p,.doc th p{margin:0}
+.doc tr>td:first-child,.doc tr>th:first-child{width:30%;background:#F8FAFB;font-weight:500}
+.doc a{color:#0B5C6B}
+@media (max-width:600px){.doc{padding:16px}}

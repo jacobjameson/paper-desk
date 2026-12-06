@@ -14,7 +14,7 @@ services:
       - key: SESSION_SECRET
         generateValue: true
       - key: APP_NAME
-        value: Paper Desk
+        value: CHDS Repository
       - key: CLAUDE_MODEL
         value: claude-sonnet-5-5
       - key: PYTHON_VERSION

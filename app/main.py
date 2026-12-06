@@ -16,16 +16,22 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import anthropic
+import mammoth
+import nh3
 from anthropic.lib import files_from_dir
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from docx import Document
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Emu, Inches
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATIC = pathlib.Path(__file__).resolve().parent / "static"
 
-APP_NAME = os.environ.get("APP_NAME", "Paper Desk")
+APP_NAME = os.environ.get("APP_NAME", "CHDS Repository")
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
 MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5")
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "16000"))
@@ -234,47 +240,137 @@ async def get_job(request: Request, job_id: str):
     return job
 
 
+# ---------- Word documents: keep tables on the page, and show them in the browser ----------
+
+def fit_tables(data: bytes) -> bytes:
+    """Give every table a fixed layout exactly as wide as the text area, so long
+    values (URLs, DOIs) wrap inside their cell instead of pushing the table off the page."""
+    try:
+        doc = Document(io.BytesIO(data))
+        if not doc.tables:
+            return data
+        sec = doc.sections[0]
+        try:
+            width = int(sec.page_width - sec.left_margin - sec.right_margin)
+        except TypeError:
+            width = int(Inches(6.5))
+        if width <= 0:
+            width = int(Inches(6.5))
+        for table in doc.tables:
+            ncols = len(table.columns)
+            if not ncols:
+                continue
+            shares = [0.28, 0.72] if ncols == 2 else [1 / ncols] * ncols
+            widths = [int(width * share) for share in shares]
+            table.autofit = False  # fixed layout: Word honours the widths below
+            pr = table._tbl.tblPr
+            for tag in ("w:tblW", "w:tblInd"):
+                for old in pr.findall(qn(tag)):
+                    pr.remove(old)
+            tbl_w = OxmlElement("w:tblW")
+            tbl_w.set(qn("w:w"), str(Emu(width).twips))
+            tbl_w.set(qn("w:type"), "dxa")
+            pr.append(tbl_w)
+            for col, w in zip(table.columns, widths):
+                col.width = Emu(w)
+            for row in table.rows:
+                cells = row.cells
+                if len(cells) == ncols:
+                    for cell, w in zip(cells, widths):
+                        cell.width = Emu(w)
+        out = io.BytesIO()
+        doc.save(out)
+        return out.getvalue()
+    except Exception as e:  # noqa: BLE001 - never block a download over formatting
+        print(f"fit_tables skipped: {e!r}")
+        return data
+
+
+PREVIEW_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "br", "strong", "em", "b", "i", "u", "sup", "sub",
+                "ul", "ol", "li", "table", "thead", "tbody", "tr", "td", "th", "a", "blockquote", "pre", "code"}
+
+
+def docx_to_html(data: bytes) -> str:
+    html = mammoth.convert_to_html(io.BytesIO(data)).value
+    return nh3.clean(html, tags=PREVIEW_TAGS, url_schemes={"http", "https", "mailto"},
+                     attributes={"a": {"href"}, "td": {"colspan", "rowspan"}, "th": {"colspan", "rowspan"}})
+
+
+async def fetch_file(file_id: str, name: str = "") -> bytes:
+    data = await (await client().files.download(file_id)).read()
+    if name.lower().endswith(".docx"):
+        data = await asyncio.to_thread(fit_tables, data)
+    return data
+
+
 @app.get("/api/files/{file_id}")
 async def download(request: Request, file_id: str, name: str = "output"):
     require_staff(request)
     if not FILE_ID.match(file_id):
         raise HTTPException(400, "Bad file id.")
+    name = safe_name(name, "output")
     try:
-        content = await client().files.download(file_id)
-        data = await content.read()
+        data = await fetch_file(file_id, name)
     except anthropic.APIStatusError as e:
         raise HTTPException(404 if e.status_code == 404 else 502, "Could not fetch that file.")
     return Response(data, media_type="application/octet-stream",
-                    headers={"Content-Disposition": f'attachment; filename="{safe_name(name, "output")}"'})
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@app.get("/api/preview/{file_id}")
+async def preview(request: Request, file_id: str):
+    """The Word document as clean HTML, for reading on the page without downloading."""
+    require_staff(request)
+    if not FILE_ID.match(file_id):
+        raise HTTPException(400, "Bad file id.")
+    try:
+        data = await fetch_file(file_id)
+        return {"html": await asyncio.to_thread(docx_to_html, data)}
+    except anthropic.APIStatusError as e:
+        raise HTTPException(404 if e.status_code == 404 else 502, "Could not fetch that document.")
+    except Exception as e:  # noqa: BLE001
+        print(f"preview failed: {e!r}")
+        raise HTTPException(422, "This document could not be shown here. Download it instead.")
 
 
 @app.post("/api/zip")
 async def zip_all(request: Request):
     """Body: {"items": [{"paper", "skillId", "text", "files": [{"id", "name"}]}]}
 
-    Skills with a "merge_csv" setting get their per-paper CSV rows combined
-    into one import file (header written once), in the order of the items.
+    One flat zip: every output file, plus one merged import CSV for skills with a
+    "merge_csv" setting (header written once, rows in the order of the items).
+    Run notes are left out unless a paper produced no files at all.
     """
     require_staff(request)
     body = await request.json()
     skills = {s.get("folder"): s for s in load_skills()}
     merged: dict[str, dict] = {}  # output filename -> {"header": [...], "rows": [...]}
     today = datetime.now(ZoneInfo(APP_TIMEZONE)).strftime("%Y-%m-%d")
+    used: set[str] = set()
+
+    def unique(name: str) -> str:
+        stem, dot, ext = name.rpartition(".")
+        candidate, n = name, 2
+        while candidate.lower() in used:
+            candidate = f"{stem}_{n}.{ext}" if dot else f"{name}_{n}"
+            n += 1
+        used.add(candidate.lower())
+        return candidate
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
         for item in (body.get("items") or [])[:200]:
             stem = safe_name(str(item.get("paper", "paper"))).removesuffix(".pdf")
             merge = (skills.get(item.get("skillId")) or {}).get("merge_csv")
-            if item.get("text"):
-                z.writestr(f"{stem}/{stem}_notes.md", str(item["text"]))
-            for f in (item.get("files") or [])[:20]:
-                if not FILE_ID.match(str(f.get("id", ""))):
-                    continue
+            files = [f for f in (item.get("files") or [])[:20] if FILE_ID.match(str(f.get("id", "")))]
+            if not files and item.get("text"):
+                z.writestr(unique(f"{stem}.md"), str(item["text"]))
+            for f in files:
                 name = safe_name(str(f.get("name", "output")))
                 try:
-                    data = await (await client().files.download(f["id"])).read()
+                    data = await fetch_file(f["id"], name)
                 except anthropic.APIError:
-                    z.writestr(f"{stem}/MISSING-{name}.txt", "This file could not be fetched.")
+                    z.writestr(unique(f"MISSING-{stem}-{name}.txt"), "This file could not be fetched.")
                     continue
                 if merge and name == merge["file"]:
                     header = next(csv.reader([merge["header"]]))
@@ -283,15 +379,15 @@ async def zip_all(request: Request):
                         if row and row != header:
                             out["rows"].append(row)
                 else:
-                    z.writestr(f"{stem}/{name}", data)
+                    z.writestr(unique(name), data)
         for name, out in merged.items():
             text = io.StringIO()
             writer = csv.writer(text, lineterminator="\n")
             writer.writerow(out["header"])
             writer.writerows(out["rows"])
-            z.writestr(safe_name(name), text.getvalue())
+            z.writestr(unique(safe_name(name)), text.getvalue())
     return Response(buf.getvalue(), media_type="application/zip",
-                    headers={"Content-Disposition": 'attachment; filename="paper-desk-results.zip"'})
+                    headers={"Content-Disposition": f'attachment; filename="CHDS_Repository_{today}.zip"'})
 
 
 # ---------- running a skill on one paper ----------
